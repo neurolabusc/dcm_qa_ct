@@ -1,0 +1,21 @@
+{
+	"Modality": "CT",
+	"Manufacturer": "Siemens",
+	"InstitutionalDepartmentName": "None",
+	"PatientPosition": "HFS",
+	"SeriesDescription": "tilt_classic_rot_20",
+	"ProtocolName": "tilt_classic_rot_20",
+	"ImageType": ["ORIGINAL", "PRIMARY", "AXIAL"],
+	"SeriesNumber": 19,
+	"SliceThickness": 1.87939,
+	"ImageOrientationPatientDICOM": [
+		0.984808,
+		0.163176,
+		0.0593912,
+		-0.173648,
+		0.925417,
+		0.336824	],
+	"BidsGuess": ["ct","_ct"],
+	"ConversionSoftware": "dcm2niix",
+	"ConversionSoftwareVersion": "v1.0.20261219"
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Synthetic gantry-tilt CT series for In/Synthetic, and a geometric check: the
 raw (non-_Tilt) NIfTI sform must place every slice at its ImagePositionPatient,
-and pixdim x*y*z must equal the voxel volume (|det| of the sform). Classic slices, Enhanced CT without
+and pixdim x*y*z must equal the voxel volume (|det| of the sform); each _Tilt image
+must keep every voxel where the raw image has it (checked on a row/column gradient copy). Classic slices, Enhanced CT without
 SpacingBetweenSlices (the parser stores the IPP distance) and Enhanced CT with a
 perpendicular SpacingBetweenSlices, each at 0 and +/-20 degrees; classic slices
 whose instance order is descending (z flip) or permuted, and feet-first (slice
@@ -38,10 +39,13 @@ def item(**kw):
     return ds
 
 
-def write_series(folder, number, enhanced, spacing, tilt, inst=(1, 2, 3), row_x=1, position="HFS", maker="SIEMENS", zs=None):
+def write_series(folder, number, enhanced, spacing, tilt, inst=(1, 2, 3), row_x=1, position="HFS", maker="SIEMENS", zs=None, rows_tilted=False, rot=0):
     name = folder.name
     c, s = math.cos(math.radians(tilt)), math.sin(math.radians(tilt))
-    orient = [row_x, 0, 0, 0, round(c, 10), round(s, 10)]
+    orient = [0, round(c, 10), round(s, 10), -1, 0, 0] if rows_tilted else [row_x, 0, 0, 0, round(c, 10), round(s, 10)]
+    if rot:  # in-plane rotation
+        a, r, cl = math.radians(rot), np.array(orient[:3]), np.array(orient[3:])
+        orient = [round(float(x), 10) for x in np.r_[math.cos(a) * r + math.sin(a) * cl, -math.sin(a) * r + math.cos(a) * cl]]
     ds = Dataset()
     ds.file_meta = FileMetaDataset()
     ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
@@ -122,6 +126,42 @@ def ipp_error(nii, n, zs=None):
     return m[2, 2], err, first, sp
 
 
+def read_nii(p):
+    b = p.read_bytes()
+    dim = struct.unpack("<8h", b[40:56])
+    m = np.array([struct.unpack("<4f", b[280 + 16 * r : 296 + 16 * r]) for r in range(3)] + [(0, 0, 0, 1)])
+    off = int(struct.unpack("<f", b[108:112])[0])
+    return m, np.frombuffer(b[off : off + 2 * dim[1] * dim[2] * dim[3]], "<i2").reshape(dim[3], dim[2], dim[1])
+
+
+def tilt_error(src, tmp):
+    """Worst _Tilt misregistration, in pixel-value units (one row is 10), against the raw image
+    (IPP-exact above): both are converted from a 16x16 copy holding 1000 + 10 * row + column, so a
+    voxel's value is a linear function of its raw row and column (padding inside the raw rows
+    counts as an error: a lost row). Also the worst slice offset."""
+    grad = Path(tmp, "grad")
+    grad.mkdir(parents=True)
+    r, c = np.mgrid[0:16, 0:16]
+    for f in src.glob("*.dcm"):
+        ds = pydicom.dcmread(f)
+        frames = int(getattr(ds, "NumberOfFrames", 1))
+        ds.Rows = ds.Columns = 16
+        ds.PixelData = np.repeat((1000 + 10 * r + c)[None].astype("<i2"), frames, 0).tobytes()
+        ds.save_as(grad / f.name, enforce_file_format=True)
+    subprocess.run([EXE, "-z", "n", "-b", "n", "-f", "out", "-o", str(grad), str(grad)], capture_output=True)
+    if not (grad / "out_Tilt_1.nii").exists():
+        return float("inf"), float("inf")
+    m_raw, raw = read_nii(grad / "out.nii")
+    m_tilt, tilt = read_nii(grad / "out_Tilt_1.nii")
+    k, j, i = np.indices(raw.shape).reshape(3, -1)
+    fit = np.linalg.lstsq(np.c_[i, j, np.ones_like(i)], raw.ravel().astype(float), rcond=None)[0]
+    k, j, i = np.indices(tilt.shape).reshape(3, -1)
+    v = np.linalg.inv(m_raw) @ m_tilt @ np.vstack([i, j, k, np.ones_like(i)])
+    inside = (v[1] >= -1e-4) & (v[1] <= raw.shape[1] - 1 + 1e-4)  # not padding or clamped rows; float residual at the edges
+    err = np.abs(tilt.ravel() - (fit[0] * v[0] + fit[1] * v[1] + fit[2]))[inside]
+    return err.max(), np.abs(v[2] - k).max()
+
+
 CASES = [
     (f"tilt_{'enhanced' if e else 'classic'}_{'spacing' if sp else 'nospacing'}_{t if t >= 0 else 'm' + str(-t)}", dict(enhanced=e, spacing=sp, tilt=t))
     for e, sp in [(False, False), (True, False), (True, True)]
@@ -135,6 +175,14 @@ CASES = [
     # these positions; the mean would give 3.5), SlicePositions exact.
     ("unequal_classic_0", dict(enhanced=False, spacing=False, tilt=0, inst=(1, 2, 3, 4, 5), zs=[0, 2, 3, 4, 10])),
     ("unequal_classic_descending_0", dict(enhanced=False, spacing=False, tilt=0, inst=(5, 4, 3, 2, 1), zs=[0, 2, 3, 4, 10])),
+    # Tilt rounding: the zero-shift slice once lost a row (2026-12-19).
+    ("tilt_classic_nospacing_25", dict(enhanced=False, spacing=False, tilt=25)),
+    # Shear along the columns: rows cannot be shifted to correct it, so no _Tilt.
+    ("tilt_classic_rows_20", dict(enhanced=False, spacing=False, tilt=20, rows_tilted=True)),
+    # ... nor _Eq: the pixels still follow the sheared stack, not the scanner transform.
+    ("tilt_classic_rows_gap_20", dict(enhanced=False, spacing=False, tilt=20, rows_tilted=True, zs=[0, 2, 6])),
+    # In-plane rotation leaves a column shear below half a pixel: _Tilt once rotated the plane to absorb it.
+    ("tilt_classic_rot_20", dict(enhanced=False, spacing=False, tilt=20, rot=10)),
 ]
 MINIMAX_WORST = 2.0
 
@@ -158,6 +206,15 @@ with tempfile.TemporaryDirectory() as tmp:
         failures += not ok
         extra = f", slice 0 {first:.6f}, SlicePositions {sp:.6f} mm" if zs else ""
         print(f"{'ok  ' if ok else 'FAIL'} {name}: sform slice column z {col_z:.4f}, max IPP error {err:.6f} mm{extra}")
+        if kw.get("rows_tilted"):
+            ok = not (set(p.name for p in out.glob("*.nii")) - {"out.nii"})
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {name}_Tilt: {'skipped' if ok else 'written'}")
+        elif kw["tilt"]:  # within int16 rounding
+            value_err, slice_err = tilt_error(src, Path(tmp, name + "_grad"))
+            ok = value_err <= 1 and slice_err < 1e-3
+            failures += not ok
+            print(f"{'ok  ' if ok else 'FAIL'} {name}_Tilt: max value error {value_err:.2f} (one row = 10), max slice offset {slice_err:.4f}")
 
     # Two images at one position (a surview's frames) stack as 4D; each carries
     # its own overlay plane (60xx), which must become one _ROI1 volume per frame,
@@ -166,7 +223,7 @@ with tempfile.TemporaryDirectory() as tmp:
     src, out = IN / name, Path(tmp, name)
     src.mkdir(parents=True, exist_ok=True)
     out.mkdir()
-    write_series(src, len(CASES) + 1, enhanced=False, spacing=False, tilt=0, inst=(1, 2), zs=[0, 0])
+    write_series(src, 16, enhanced=False, spacing=False, tilt=0, inst=(1, 2), zs=[0, 0])  # series number fixed: Ref names
     for k, bits in enumerate((b"\x01\x00", b"\x01\x80")):
         f = src / f"{k}.dcm"
         ds = pydicom.dcmread(f)
